@@ -1,0 +1,81 @@
+Vagrant.configure(2) do |config|
+  config.vm.box = "centos/7"
+
+  # CentOS 7 снят с поддержки. Плагин vagrant-vbguest ещё ДО провижининга
+  # пытается поставить Guest Additions через yum и падает на мёртвом mirrorlist.
+  if Vagrant.has_plugin?("vagrant-vbguest")
+    config.vbguest.auto_update = false
+  end
+
+  # В боксе нет Guest Additions, а rsync на Windows нет: общую папку отключаем,
+  # файлы для Ansible загружаем в ВМ провижинером "file" (см. ниже).
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  config.vm.provider "virtualbox" do |v|
+    v.memory = 512   # 256 МБ мало для yum с метаданными EPEL
+  end
+
+  # 1. Чиним репозитории и ставим Ansible внутри ВМ
+  config.vm.provision "repos-and-ansible", type: "shell", inline: <<-'SHELL'
+    set -e
+    # CentOS 7: mirrorlist мёртв, переключаем на vault.centos.org
+    sed -i -e 's|^mirrorlist=|#mirrorlist=|' \
+           -e 's|^#[[:space:]]*baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|' \
+           /etc/yum.repos.d/CentOS-Base.repo
+    yum clean all
+    # свежие корневые сертификаты, иначе HTTPS к архиву EPEL может не пройти
+    yum update -y ca-certificates
+    yum install -y epel-release
+    # EPEL 7 тоже перенесён в архив
+    sed -i -e 's|^metalink=|#metalink=|' \
+           -e 's|^#[[:space:]]*baseurl=http://download.fedoraproject.org/pub/epel|baseurl=https://archive.fedoraproject.org/pub/archive/epel|' \
+           /etc/yum.repos.d/epel.repo
+    yum clean all
+    yum install -y ansible
+  SHELL
+
+  # 2. Загружаем каталог provisioning в ВМ
+  config.vm.provision "upload", type: "file", source: "provisioning", destination: "/tmp/provisioning_upload"
+
+  config.vm.provision "place-files", type: "shell", inline: <<-'SHELL'
+    set -e
+    rm -rf /home/vagrant/provisioning
+    mkdir -p /home/vagrant/provisioning
+    src=$(dirname "$(find /tmp/provisioning_upload -name playbook.yml | head -n1)")
+    cp -a "$src"/. /home/vagrant/provisioning/
+    chown -R vagrant:vagrant /home/vagrant/provisioning
+    rm -rf /tmp/provisioning_upload
+  SHELL
+
+  # 3. Ansible запускается внутри каждой ВМ (на Windows-хосте Ansible нет)
+  config.vm.provision "ansible_local" do |ansible|
+    ansible.install = false
+    ansible.provisioning_path = "/home/vagrant/provisioning"
+    ansible.playbook = "playbook.yml"
+    ansible.become = true
+    # Vagrant не определил версию Ansible и включил режим 1.8 (ключ --sudo,
+    # которого в Ansible 2.9 нет). Задаём режим явно: будет --become.
+    ansible.compatibility_mode = "2.0"
+    ansible.verbose = "v"
+  end
+
+  config.vm.define "ns01" do |ns01|
+    ns01.vm.network "private_network", ip: "192.168.50.10", virtualbox__intnet: "dns"
+    ns01.vm.hostname = "ns01"
+  end
+
+  config.vm.define "ns02" do |ns02|
+    ns02.vm.network "private_network", ip: "192.168.50.11", virtualbox__intnet: "dns"
+    ns02.vm.hostname = "ns02"
+  end
+
+  config.vm.define "client" do |client|
+    client.vm.network "private_network", ip: "192.168.50.15", virtualbox__intnet: "dns"
+    client.vm.hostname = "client"
+  end
+
+  config.vm.define "client2" do |client2|
+    client2.vm.network "private_network", ip: "192.168.50.16", virtualbox__intnet: "dns"
+    client2.vm.hostname = "client2"
+  end
+end

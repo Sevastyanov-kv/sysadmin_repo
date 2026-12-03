@@ -1,0 +1,174 @@
+---
+# ---------- Все хосты: репозитории, пакеты, время, ключ для трансфера зон ----------
+- hosts: all
+  become: yes
+  tasks:
+    # CentOS 7 снят с поддержки: mirrorlist больше не работает, переключаем на vault
+    - name: disable dead mirrorlist
+      replace:
+        path: /etc/yum.repos.d/CentOS-Base.repo
+        regexp: '^mirrorlist='
+        replace: '#mirrorlist='
+
+    - name: use vault.centos.org as baseurl
+      replace:
+        path: /etc/yum.repos.d/CentOS-Base.repo
+        regexp: '^#\s*baseurl=http://mirror.centos.org'
+        replace: 'baseurl=http://vault.centos.org'
+
+    - name: install packages
+      yum:
+        name:
+          - bind
+          - bind-utils
+          - vim
+        state: latest
+        update_cache: true
+
+    - name: start chronyd
+      service:
+        name: chronyd
+        state: started
+        enabled: true
+
+    - name: copy transferkey to all servers and the client
+      copy:
+        src: named.zonetransfer.key
+        dest: /etc/named.zonetransfer.key
+        owner: root
+        group: named
+        mode: "0644"
+
+# ---------- ns01 (master) ----------
+- hosts: ns01
+  become: yes
+  tasks:
+    - name: copy named.conf
+      copy:
+        src: master-named.conf
+        dest: /etc/named.conf
+        owner: root
+        group: named
+        mode: "0640"
+
+    - name: copy zones
+      copy:
+        src: "{{ item }}"
+        dest: /etc/named/
+        owner: root
+        group: named
+        mode: "0660"
+      with_items:
+        - named.ddns.lab
+        - named.dns.lab
+        - named.dns.lab.client
+        - named.dns.lab.rev
+        - named.newdns.lab
+
+    - name: copy resolv.conf to the servers
+      template:
+        src: servers-resolv.conf.j2
+        dest: /etc/resolv.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: set /etc/named permissions
+      file:
+        path: /etc/named
+        owner: root
+        group: named
+        mode: "0670"
+
+    # SELinux остаётся Enforcing: возвращаем штатные контексты файлов
+    - name: restore SELinux contexts
+      command: restorecon -R /etc/named.conf /etc/named /etc/named.zonetransfer.key
+      changed_when: false
+
+    - name: check named.conf syntax
+      command: named-checkconf /etc/named.conf
+      changed_when: false
+
+    - name: ensure named is running and enabled
+      service:
+        name: named
+        state: restarted
+        enabled: yes
+
+# ---------- ns02 (slave) ----------
+- hosts: ns02
+  become: yes
+  tasks:
+    - name: copy named.conf
+      copy:
+        src: slave-named.conf
+        dest: /etc/named.conf
+        owner: root
+        group: named
+        mode: "0640"
+
+    - name: copy resolv.conf to the servers
+      template:
+        src: servers-resolv.conf.j2
+        dest: /etc/resolv.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: set /etc/named permissions
+      file:
+        path: /etc/named
+        owner: root
+        group: named
+        mode: "0670"
+
+    # файлы slave-зон named пишет только сюда (контекст named_cache_t)
+    - name: ensure /var/named/slaves exists
+      file:
+        path: /var/named/slaves
+        state: directory
+        owner: named
+        group: named
+        mode: "0770"
+
+    - name: restore SELinux contexts
+      command: restorecon -R /etc/named.conf /etc/named /etc/named.zonetransfer.key /var/named/slaves
+      changed_when: false
+
+    - name: check named.conf syntax
+      command: named-checkconf /etc/named.conf
+      changed_when: false
+
+    - name: ensure named is running and enabled
+      service:
+        name: named
+        state: restarted
+        enabled: yes
+
+# ---------- client, client2 ----------
+- hosts: client,client2
+  become: yes
+  tasks:
+    - name: copy resolv.conf to the client
+      copy:
+        src: client-resolv.conf
+        dest: /etc/resolv.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: copy rndc conf file
+      copy:
+        src: rndc.conf
+        dest: /home/vagrant/rndc.conf
+        owner: vagrant
+        group: vagrant
+        mode: "0644"
+
+    - name: copy motd to the client
+      copy:
+        src: client-motd
+        dest: /etc/motd
+        owner: root
+        group: root
+        mode: "0644"
